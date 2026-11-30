@@ -164,3 +164,67 @@ test('downloadFeedbackExport triggers a browser download named auradesk-feedback
     URL.revokeObjectURL = originalRevokeObjectURL
   }
 })
+
+test('downloadFeedbackExport still works when nothing is rated (empty file, valid JSON)', () => {
+  const state = { clicked: 0 }
+  const originalDocument = global.document
+  const originalCreateObjectURL = URL.createObjectURL
+  global.document = {
+    body: { appendChild() {} },
+    createElement() {
+      return {
+        href: '',
+        download: '',
+        click() { state.clicked++ },
+        remove() {}
+      }
+    }
+  }
+  URL.createObjectURL = () => 'blob:mock-url'
+
+  try {
+    const exportData = downloadFeedbackExport({ messages: [], feedback: {} })
+    assert.equal(state.clicked, 1, 'a download still triggers even with an empty export')
+    assert.equal(exportData.version, 1)
+    assert.deepEqual(exportData.feedback, [])
+    // The serialized text must be valid JSON that parses back correctly.
+    const parsed = JSON.parse(serializeFeedbackExport(exportData))
+    assert.deepEqual(parsed, exportData)
+  } finally {
+    global.document = originalDocument
+    URL.createObjectURL = originalCreateObjectURL
+  }
+})
+
+test('exports preserve unicode and emoji in prompts and responses', () => {
+  const base = Date.parse('2026-11-26T09:00:00Z')
+  const exportData = buildFeedbackExport({
+    messages: [
+      { id: 'u1', role: 'user', text: '你好 🌍 — café order?', at: base },
+      { id: 'a1', role: 'agent', text: '已收到，正在处理 🎉', at: base + 1000 }
+    ],
+    feedback: { a1: 'up' }
+  })
+  assert.equal(exportData.feedback.length, 1)
+  assert.equal(exportData.feedback[0].prompt, '你好 🌍 — café order?')
+  assert.equal(exportData.feedback[0].response, '已收到，正在处理 🎉')
+  // Serialization keeps the characters intact (JSON.stringify escapes but round-trips).
+  assert.equal(JSON.parse(serializeFeedbackExport(exportData)).feedback[0].response, '已收到，正在处理 🎉')
+  assertAgentEvalShape(exportData)
+})
+
+test('exports include every rated reply in conversation order (up to many records)', () => {
+  const base = Date.parse('2026-11-26T09:00:00Z')
+  const messages = []
+  const feedback = {}
+  for (let i = 1; i <= 10; i++) {
+    messages.push({ id: `u${i}`, role: 'user', text: `question ${i}`, at: base + (i - 1) * 2000 })
+    messages.push({ id: `a${i}`, role: 'agent', text: `answer ${i}`, at: base + (i - 1) * 2000 + 1000 })
+    feedback[`a${i}`] = i % 2 === 0 ? 'up' : 'down'
+  }
+  const exportData = buildFeedbackExport({ messages, feedback })
+  assert.equal(exportData.feedback.length, 10, 'all rated replies are exported')
+  assert.deepEqual(exportData.feedback.map(r => r.id), Array.from({ length: 10 }, (_, i) => `a${i + 1}`))
+  assert.equal(exportData.feedback[9].rating, 'up')
+  assertAgentEvalShape(exportData)
+})
